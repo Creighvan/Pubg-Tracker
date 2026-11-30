@@ -34,7 +34,7 @@ import discord
 
 from modules.config import RANKED_MODE_LABELS
 from modules.protection import LEADERSHIP_ICON
-from modules.utils import _channel_mention, _safe_div, normalize_player_name, _format_utc_time, next_daily_utc, discord_time, LAST_ACTIVE_RUN_UTC, next_last_active_report
+from modules.utils import _channel_mention, _safe_div, normalize_player_name, _format_utc_time, next_daily_utc, discord_time, LAST_ACTIVE_RUN_UTC, RANKED_DEFAULT_UTC, next_last_active_report
 import translations
 
 # Import scheduler helpers from bot.utils (these are used in build_report_status_embed)
@@ -102,12 +102,14 @@ def build_report_status_embed(guild_cfg: dict) -> discord.Embed:
         # Special handling for the Ranked report - it updates in place at a fixed UTC time
         if name == "🏆 Ranked":
             hour = guild_cfg.get(hour_key)
-            if hour is not None:
-                minute = guild_cfg.get(minute_key, 0)
-                schedule = translations.get_translation(lang, "updates_in_place_schedule").format(hour=hour, minute=minute)
-                next_time = _format_utc_time(next_daily_utc(hour, minute))
-                embed.add_field(name=name.replace("🟢 ", "").replace("🏆 ", ""), value=f"{_channel_mention(channel_id)}\n{schedule}\n**{translations.get_translation(lang, 'next_run_label')}** {next_time}", inline=False)
-                continue
+            if hour is None:
+                hour, minute = RANKED_DEFAULT_UTC          # not set: the scheduler uses the default time
+            else:
+                minute = guild_cfg.get(minute_key) or 0
+            schedule = translations.get_translation(lang, "updates_in_place_schedule").format(hour=hour, minute=minute)
+            next_time = _format_utc_time(next_daily_utc(hour, minute))
+            embed.add_field(name=name.replace("🟢 ", "").replace("🏆 ", ""), value=f"{_channel_mention(channel_id)}\n{schedule}\n**{translations.get_translation(lang, 'next_run_label')}** {next_time}", inline=False)
+            continue
         hour = guild_cfg.get(hour_key)
         if hour is None:
             schedule = translations.get_translation(lang, "every_hours_schedule").format(interval=interval)

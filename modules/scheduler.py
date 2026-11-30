@@ -62,7 +62,7 @@ from modules.reports import (
     fetch_survival_mastery_report,
 )
 from modules.embeds import build_feedback_prompt_embed
-from modules.utils import _is_due, _is_weekly_due, get_current_pubg_day, LAST_ACTIVE_RUN_UTC, most_recent_slot
+from modules.utils import _is_due, _is_weekly_due, get_current_pubg_day, LAST_ACTIVE_RUN_UTC, RANKED_DEFAULT_UTC, most_recent_slot
 
 
 # Maintenance state tracking
@@ -340,8 +340,14 @@ async def auto_ranked():
             continue
         
         # Get configured time (defaults to 04:30 UTC if not set)
-        ranked_hour = guild_cfg.get("ranked_hour_utc", 4)
-        ranked_minute = guild_cfg.get("ranked_minute_utc", 30)
+        # storage saves an unset time as None, so .get(key, default) would NOT use the default and
+        # now_utc.replace(hour=None) would raise TypeError, which stops this whole loop.
+        ranked_hour = guild_cfg.get("ranked_hour_utc")
+        ranked_minute = guild_cfg.get("ranked_minute_utc")
+        if ranked_hour is None:
+            ranked_hour, ranked_minute = RANKED_DEFAULT_UTC        # not set: the default daily time
+        elif ranked_minute is None:
+            ranked_minute = 0
         
         # Calculate reset time for today
         reset_time_utc = now_utc.replace(hour=ranked_hour, minute=ranked_minute, second=0, microsecond=0)
@@ -968,10 +974,31 @@ def _spawn_once(factory, name: str, loop=None):
     return _spawn(factory(), name, loop)
 
 
+CRASH_RESTART_DELAY_SECONDS = 60
+
+
+def _install_crash_recovery(task_loop, label: str):
+    """discord.py stops a tasks.loop for good if its code raises something unexpected.
+
+    A single bad value for one server would then silence that report for every server until the
+    bot was restarted. This logs the crash and starts the loop again after a short pause.
+    """
+    if getattr(task_loop, "_crash_recovery_installed", False):
+        return
+    task_loop._crash_recovery_installed = True
+
+    @task_loop.error
+    async def _on_error(exc):
+        logger.error(f"[scheduler] {label} crashed and stopped: {type(exc).__name__}: {exc}; "
+                     f"restarting it in {CRASH_RESTART_DELAY_SECONDS}s", exc_info=exc)
+        asyncio.get_running_loop().call_later(CRASH_RESTART_DELAY_SECONDS, lambda: _start_loop(task_loop, label))
+
+
 def _start_loop(task_loop, label: str):
     """Start a tasks.loop unless it is already running (restarts one that died)."""
     if task_loop.is_running():
         return
+    _install_crash_recovery(task_loop, label)
     logger.info(f"[scheduler] Starting {label}")
     task_loop.start()
 

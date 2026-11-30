@@ -4,7 +4,6 @@ Admin command implementations for PUBG Tracker bot.
 
 import logging
 import storage
-from datetime import datetime, timezone
 import discord
 
 logger = logging.getLogger(__name__)

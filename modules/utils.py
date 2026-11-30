@@ -193,6 +193,9 @@ def utc_with_local(hhmm_utc: str, when: datetime, style: str = "F") -> str:
 
 # Last Active refreshes ONCE a day, shortly after this UTC time (the scheduler checks
 # every 15 minutes, so it posts within about 15 minutes of it). Change it here only.
+# Daily ranked report time for servers that have not set one (the scheduler and /reportstatus both use it).
+RANKED_DEFAULT_UTC = (4, 30)
+
 LAST_ACTIVE_RUN_UTC = (3, 0)
 
 

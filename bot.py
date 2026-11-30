@@ -391,33 +391,6 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 # ---------- helpers ----------
 
-def _detect_statistical_anomalies(stats: dict) -> list[str]:
-    """Return human-readable flags for statistically implausible lifetime stats."""
-    flags: list[str] = []
-    rounds = stats.get("roundsPlayed", 0)
-    if rounds <= 0:
-        return flags
-    kills = stats.get("kills", 0)
-    deaths = stats.get("deaths", 0)
-    wins = stats.get("wins", 0)
-    headshots = stats.get("headshotKills", 0)
-    damage = stats.get("damageDealt", 0)
-    kd = kills / max(deaths, 1)
-    kills_per_round = kills / rounds
-    hs_rate = (headshots / kills * 100) if kills else 0
-    avg_damage = damage / rounds
-    if kd > 10:
-        flags.append(f"Extremely high K/D: {kd:.2f}")
-    if kills_per_round > 8:
-        flags.append(f"Very high kills per round: {kills_per_round:.2f}")
-    if hs_rate > 80 and kills >= 50:
-        flags.append(f"Very high headshot rate: {hs_rate:.1f}%")
-    if avg_damage > 2000:
-        flags.append(f"Very high average damage: {avg_damage:.0f}")
-    if rounds > 10 and wins / rounds > 0.5:
-        flags.append(f"Very high win rate: {wins / rounds * 100:.1f}%")
-    return flags
-
 # (Moved to bot/utils.py)
 
 
@@ -466,8 +439,8 @@ async def on_ready():
         if not _commands_synced_once:
             # Sync commands globally once. Discord propagates to all guilds automatically.
             _command_templates = bot.tree.get_commands()
-            synced = await bot.tree.sync()
-            logger.info(f"Synced {len(synced)} commands globally")
+            global_count, admin_count = await sync_application_commands()
+            logger.info(f"Synced {global_count} commands globally and {admin_count if admin_count is not None else '0 (sync failed)'} admin-server commands")
             _commands_synced_once = True
     except Exception as e:
         # A sync hiccup here should NEVER prevent the scheduled reports
@@ -729,12 +702,6 @@ async def resetinactivedate(interaction: discord.Interaction, name: str):
 @bot.tree.command(description="List everyone currently tracked for this server's clan")
 async def roster(interaction: discord.Interaction):
     await roster_impl(interaction)
-
-@bot.tree.command(description="Report suspicious statistics for manual review")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def reportcheater(interaction: discord.Interaction):
-    await reportcheater_impl(interaction, pubg, _detect_statistical_anomalies)
-
 
 @bot.tree.command(description="Run all active scheduled reports immediately")
 @app_commands.checks.has_permissions(manage_guild=True)
@@ -1074,7 +1041,7 @@ async def setscheduledmaintenancechannel(interaction: discord.Interaction):
     await setscheduledmaintenancechannel_impl(interaction)
 
 
-@bot.tree.command(description="[Admin] Schedule a PUBG server maintenance notice (posts to every server; bot owner only)")
+@bot.tree.command(description="[Admin] Schedule a PUBG server maintenance notice (posts to every server; admin team only)")
 @app_commands.guilds(ADMIN_SERVER_ID)
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(start_date="Start date (YYYY-MM-DD UTC)", start_hour="Start hour (0-23 UTC)", duration_hours="Duration in hours (e.g., 8.5)")
@@ -1085,7 +1052,7 @@ async def schedulemaintenance(interaction: discord.Interaction, start_date: str,
     await schedulemaintenance_impl(interaction, start_date, start_hour, duration_hours)
 
 
-@bot.tree.command(description="[Admin] Clear the scheduled maintenance notice (bot owner only)")
+@bot.tree.command(description="[Admin] Clear the scheduled maintenance notice (admin team only)")
 @app_commands.guilds(ADMIN_SERVER_ID)
 @app_commands.default_permissions(administrator=True)
 async def clearmaintenance(interaction: discord.Interaction):
@@ -1095,7 +1062,7 @@ async def clearmaintenance(interaction: discord.Interaction):
     await clearmaintenance_impl(interaction)
 
 
-@bot.tree.command(description="[Admin] Force-post a maintenance status correction to every server (bot owner only)")
+@bot.tree.command(description="[Admin] Force-post a maintenance status correction to every server (admin team only)")
 @app_commands.guilds(ADMIN_SERVER_ID)
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(status="Status to post: 'down' or 'online'")
@@ -1106,24 +1073,69 @@ async def forcemaintenance(interaction: discord.Interaction, status: str):
     await forcemaintenance_impl(interaction, status)
 
 
-@bot.tree.command(description="Show each player's top weapon mastery and survival level (slow — 2 calls/player)")
+# --- /masterystats -------------------------------------------------------------------------------
+# A mastery run makes about two PUBG requests per player, spaced seconds apart, so a big roster takes
+# many minutes. Only one run per server at a time (a second would just queue behind the first and slow
+# every other report), and each task is kept in a set so Python cannot discard it while it is running.
+MASTERY_REQUESTS_PER_PLAYER = 2
+_mastery_running: set[int] = set()
+_mastery_tasks: set = set()
+
+
+def _mastery_minutes(player_count: int) -> int:
+    seconds_per_request = getattr(pubg, "_minimum_gap", 7) or 7
+    return max(1, round(player_count * MASTERY_REQUESTS_PER_PLAYER * seconds_per_request / 60))
+
+
+@bot.tree.command(description="Show each player's top weapon mastery and survival level (slow: 2 calls per player)")
 async def masterystats(interaction: discord.Interaction):
-    await interaction.response.send_message("⏳ Processing mastery data for all tracked players... This takes ~35 minutes. Results will be posted when complete.", ephemeral=True)
-    
-    # Run in background to avoid timeout
-    asyncio.create_task(_run_masterystats_background(interaction.channel_id, interaction.guild_id))
+    guild_cfg = await storage.get_guild(interaction.guild_id)
+    players = guild_cfg.get("players", [])
+    if not players:
+        await interaction.response.send_message("❌ No players are tracked on this server yet.", ephemeral=True)
+        return
+    if interaction.guild_id in _mastery_running:
+        await interaction.response.send_message(
+            "⏳ A mastery report is already running for this server. It will be posted here when it is done.",
+            ephemeral=True)
+        return
+
+    await interaction.response.send_message(
+        f"⏳ Processing mastery data for {len(players)} tracked players. This takes about "
+        f"{_mastery_minutes(len(players))} minute(s). The results will be posted in this channel when they are ready.",
+        ephemeral=True)
+
+    # Run in background to avoid the interaction timeout
+    _mastery_running.add(interaction.guild_id)
+    task = asyncio.create_task(_run_masterystats_background(interaction.channel_id, interaction.guild_id))
+    _mastery_tasks.add(task)
+    task.add_done_callback(_mastery_tasks.discard)
+
 
 async def _run_masterystats_background(channel_id, guild_id):
-    """Background task to process mastery stats and post results."""
+    """Background task to process mastery stats and post results (or say why it could not)."""
+    from modules.scheduler import _get_channel_cached
+    channel = None
     try:
+        channel = await _get_channel_cached(channel_id, guild_id)
         result = await fetch_mastery_report(guild_id, None)
-        if result:
+        if channel is None:
+            logger.warning(f"[masterystats_background] Guild {guild_id}: channel {channel_id} not found, nothing posted")
+        elif result:
             embed, _ = result
-            channel = bot.get_channel(channel_id)
-            if channel:
-                await channel.send(embed=embed)
+            await channel.send(embed=embed)
+        else:
+            await channel.send("No mastery data was found for the tracked players.")
     except Exception as e:
         logger.error(f"[masterystats_background] Error: {e}", exc_info=e)
+        if channel is not None:
+            try:
+                await channel.send(f"❌ The mastery report could not be completed: {e}"[:1900])
+            except Exception:
+                pass
+    finally:
+        _mastery_running.discard(guild_id)
+
 
 @bot.tree.command(description="Check the official leaderboard for roster placements (most won't appear — top ladder only)")
 @app_commands.describe(pages="How many 500-player pages to check (default 4 = top 2000)")
@@ -1389,6 +1401,24 @@ class FeedbackPromptView(discord.ui.View):
         await interaction.response.send_modal(FeedbackModal())
 
 
+async def sync_application_commands() -> tuple[int, int | None]:
+    """Register the bot's slash commands with Discord.
+
+    Global commands go to every server. The [Admin] commands carry @app_commands.guilds(ADMIN_SERVER_ID),
+    so they live ONLY in the admin server, and a plain bot.tree.sync() does not send those: they need a
+    second sync for that server, otherwise they exist nowhere. Returns (global count, admin-server
+    count, or None if the admin-server sync failed, for example if the bot is not in that server).
+    """
+    global_synced = await bot.tree.sync()
+    admin_count = None
+    try:
+        admin_synced = await bot.tree.sync(guild=discord.Object(id=ADMIN_SERVER_ID))
+        admin_count = len(admin_synced)
+    except Exception as e:
+        logger.warning(f"Admin-server command sync failed (is the bot in server {ADMIN_SERVER_ID}?): {e}")
+    return len(global_synced), admin_count
+
+
 @bot.tree.command(description="[Admin] Resync Discord commands")
 @app_commands.guilds(ADMIN_SERVER_ID)
 @app_commands.describe(
@@ -1416,10 +1446,10 @@ async def resynccommands(
         
         # Sync to Discord (this will update existing commands)
         # Discord's API handles deduplication automatically
-        synced = await bot.tree.sync()
-        logger.info(f"Resynced {len(synced)} commands globally")
+        global_count, admin_count = await sync_application_commands()
+        logger.info(f"Resynced {global_count} commands globally and {admin_count} admin-server commands")
         
-        await interaction.followup.send(f"✅ Commands resynced! ({len(synced)} commands registered). Note: Discord may take up to an hour to update global commands in the command list.")
+        await interaction.followup.send(f"✅ Commands resynced! ({global_count} global + {admin_count if admin_count is not None else 0} admin-server commands registered). Note: Discord may take up to an hour to update global commands in the command list.")
     except Exception as e:
         logger.error(f"Failed to resync commands: {e}", exc_info=True)
         await interaction.followup.send(f"❌ Failed to resync commands: {e}")
