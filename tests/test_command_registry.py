@@ -14,9 +14,11 @@ PRELUDE = ("import sys, json, logging, asyncio\nlogging.disable(logging.CRITICAL
            "import bot as b\nimport discord\n")
 
 ADMIN_COMMANDS = {
-    "setauditchannel", "clearauditchannel", "showauditconfig", "schedulemaintenance", "clearmaintenance",
-    "forcemaintenance", "botservers", "resetcorruption", "resynccommands", "askfeedback",
+    "setauditchannel", "clearauditchannel", "showauditconfig", "botservers", "resetcorruption", "resynccommands",
+    "askfeedback",
 }
+# open to everyone in every server (they act on all servers, so each use is logged with who ran it)
+MAINTENANCE_COMMANDS = {"schedulemaintenance", "clearmaintenance", "forcemaintenance"}
 REMOVED = {
     "chemistry", "mapstats", "reportcheater", "bestsquad", "matches", "refreshranked", "updateranked", "postnow",
     "posthighlights", "achievements", "streaks", "weeklyawards", "pingtoggle", "linkme", "linkplayer", "unlinkme",
@@ -57,6 +59,16 @@ def test_the_admin_commands_exist_only_in_the_admin_server():
     assert admin_names == ADMIN_COMMANDS
     assert not ADMIN_COMMANDS & global_names, "an admin command is also registered for every server"
     assert data["admin_id"] == 1539320166318481459
+
+
+def test_the_maintenance_commands_are_available_in_every_server():
+    data = registry()
+    global_names = {n for n, _ in data["global"]}
+    admin_names = {n for n, _ in data["admin"]}
+    assert MAINTENANCE_COMMANDS <= global_names
+    assert not MAINTENANCE_COMMANDS & admin_names
+    descriptions = dict(data["global"])
+    assert not any("[Admin]" in descriptions[n] for n in MAINTENANCE_COMMANDS)
 
 
 def test_admin_commands_are_labelled_as_admin():

@@ -55,14 +55,17 @@ def test_nothing_in_production_code_still_refers_to_them():
     assert not hits, hits
 
 
-def test_maintenance_commands_are_owner_only():
+def test_maintenance_commands_are_open_to_everyone_in_every_server():
     commands = _commands()
     for name in ("schedulemaintenance", "clearmaintenance", "forcemaintenance"):
         node, decorators = commands[name]
-        assert any("default_permissions" in d and "administrator=True" in d for d in decorators), name
-        assert not any("has_permissions(manage_guild" in d for d in decorators), name
-        assert "_is_admin_authorized" in ast.unparse(node.body[0]), f"{name}: the owner check must be the first thing it does"
-        assert "[Admin]" in next(d for d in decorators if "tree.command" in d)
+        joined = " ".join(decorators)
+        assert "default_permissions" not in joined, f"{name}: must not require admin rights"
+        assert "has_permissions" not in joined, f"{name}: must not require a server permission"
+        assert "guilds(" not in joined, f"{name}: must be registered for every server, not one"
+        assert "_is_admin_authorized" not in ast.unparse(node), f"{name}: must not have an owner or admin check"
+        assert "[Admin]" not in next(d for d in decorators if "tree.command" in d)
+        assert "_log_maintenance_command" in ast.unparse(node.body[0]), f"{name}: the first thing it does is log who used it"
 
 
 def test_server_level_settings_stay_available_to_server_admins():

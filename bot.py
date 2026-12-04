@@ -1041,35 +1041,28 @@ async def setscheduledmaintenancechannel(interaction: discord.Interaction):
     await setscheduledmaintenancechannel_impl(interaction)
 
 
-@bot.tree.command(description="[Admin] Schedule a PUBG server maintenance notice (posts to every server; admin team only)")
-@app_commands.guilds(ADMIN_SERVER_ID)
-@app_commands.default_permissions(administrator=True)
+def _log_maintenance_command(interaction: discord.Interaction, name: str):
+    """These three commands are open to everyone in every server but act on ALL servers, so say who used them."""
+    logger.info(f"[maintenance] /{name} used by {interaction.user} ({interaction.user.id}) in guild {interaction.guild_id}")
+
+
+@bot.tree.command(description="Schedule a PUBG server maintenance notice (posts to every server's maintenance channel)")
 @app_commands.describe(start_date="Start date (YYYY-MM-DD UTC)", start_hour="Start hour (0-23 UTC)", duration_hours="Duration in hours (e.g., 8.5)")
 async def schedulemaintenance(interaction: discord.Interaction, start_date: str, start_hour: app_commands.Range[int, 0, 23], duration_hours: float):
-    if not await _is_admin_authorized(interaction):
-        await interaction.response.send_message("⛔ This command can only be used by the bot owner.", ephemeral=True)
-        return
+    _log_maintenance_command(interaction, "schedulemaintenance")
     await schedulemaintenance_impl(interaction, start_date, start_hour, duration_hours)
 
 
-@bot.tree.command(description="[Admin] Clear the scheduled maintenance notice (admin team only)")
-@app_commands.guilds(ADMIN_SERVER_ID)
-@app_commands.default_permissions(administrator=True)
+@bot.tree.command(description="Clear the scheduled maintenance notice (for every server)")
 async def clearmaintenance(interaction: discord.Interaction):
-    if not await _is_admin_authorized(interaction):
-        await interaction.response.send_message("⛔ This command can only be used by the bot owner.", ephemeral=True)
-        return
+    _log_maintenance_command(interaction, "clearmaintenance")
     await clearmaintenance_impl(interaction)
 
 
-@bot.tree.command(description="[Admin] Force-post a maintenance status correction to every server (admin team only)")
-@app_commands.guilds(ADMIN_SERVER_ID)
-@app_commands.default_permissions(administrator=True)
+@bot.tree.command(description="Post a maintenance status correction (down/online) to every server's maintenance channel")
 @app_commands.describe(status="Status to post: 'down' or 'online'")
 async def forcemaintenance(interaction: discord.Interaction, status: str):
-    if not await _is_admin_authorized(interaction):
-        await interaction.response.send_message("⛔ This command can only be used by the bot owner.", ephemeral=True)
-        return
+    _log_maintenance_command(interaction, "forcemaintenance")
     await forcemaintenance_impl(interaction, status)
 
 
