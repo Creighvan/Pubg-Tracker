@@ -69,6 +69,9 @@ def test_the_maintenance_commands_are_available_in_every_server():
     assert not MAINTENANCE_COMMANDS & admin_names
     descriptions = dict(data["global"])
     assert not any("[Admin]" in descriptions[n] for n in MAINTENANCE_COMMANDS)
+    # each server looks after its own notices: the commands must not promise to reach other servers
+    assert all("this server" in descriptions[n] for n in MAINTENANCE_COMMANDS)
+    assert not any("every server" in descriptions[n] for n in MAINTENANCE_COMMANDS)
 
 
 def test_admin_commands_are_labelled_as_admin():

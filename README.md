@@ -332,9 +332,9 @@ No manual match recording is required — historical data accumulates in the bac
 | `/setstatuschannel` | Set this channel to show live bot status — updates only when something happens, never on a timer |
 | `/setmaintenancechannel` | Set this channel for automatic PUBG server maintenance status updates (servers down/back online) |
 | `/setscheduledmaintenancechannel` | Set this channel for scheduled maintenance notices (advance warnings) |
-| `/schedulemaintenance <date> <hour> <duration>` | Schedule a maintenance notice for advance warning. Open to everyone in every server; it posts to every server's maintenance channel |
-| `/clearmaintenance` | Clear the scheduled maintenance notice (for every server) |
-| `/forcemaintenance <down/online>` | Post a maintenance status correction to every server's maintenance channel |
+| `/schedulemaintenance <date> <hour> <duration>` | Schedule a maintenance notice for this server: announced in its maintenance channel, with a reminder 30 minutes before the start. Each server manages its own |
+| `/clearmaintenance` | Clear this server's scheduled maintenance notice |
+| `/forcemaintenance <down/online>` | Post a maintenance status update in this server's maintenance channel |
 | `/donate` | Show the optional donation links (Ko-Fi and Buy Me a Coffee) |
 | `/setchannel` | Set current channel as the auto-post destination |
 | `/setinterval <1-24>` | How often (hours) the digest auto-posts — ignored if `/setdigesttime` is set |

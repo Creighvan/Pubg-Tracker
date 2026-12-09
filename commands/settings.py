@@ -244,7 +244,7 @@ async def setscheduledmaintenancechannel_impl(interaction):
 
 
 async def schedulemaintenance_impl(interaction, start_date, start_hour, duration_hours):
-    """Implementation of schedulemaintenance command."""
+    """Implementation of schedulemaintenance: a maintenance notice for THIS server only."""
     # Defer immediately to prevent timeout
     try:
         await interaction.response.defer()
@@ -254,30 +254,42 @@ async def schedulemaintenance_impl(interaction, start_date, start_hour, duration
 
     try:
         from datetime import datetime, timezone, timedelta
-        from modules.maintenance import set_scheduled_maintenance
-        
+        from modules.maintenance import set_scheduled_maintenance, maintenance_channel_for
+
+        guild_cfg = await storage.get_guild(interaction.guild_id)
+        channel_id = maintenance_channel_for(guild_cfg, scheduled=True)
+        if channel_id is None:
+            await interaction.followup.send(
+                "❌ This server has no maintenance channel yet. Run /setmaintenancechannel (or "
+                "/setscheduledmaintenancechannel) in the channel where notices should appear, then try again.",
+                ephemeral=True)
+            return
+
         # Parse the date and time
         start_time = datetime.strptime(f"{start_date} {start_hour}", "%Y-%m-%d %H").replace(tzinfo=timezone.utc)
         end_time = start_time + timedelta(hours=float(duration_hours))
-        
+
         # Validate times
         now = datetime.now(timezone.utc)
         if start_time < now:
             await interaction.followup.send("❌ Start time must be in the future.", ephemeral=True)
             return
-        
+
         if end_time > now + timedelta(days=7):
             await interaction.followup.send("❌ Maintenance duration cannot exceed 7 days.", ephemeral=True)
             return
-        
-        # Schedule the maintenance
-        await set_scheduled_maintenance(start_time, end_time, "Manual")
-        
-        await interaction.followup.send(
-            f"✅ Maintenance scheduled for {start_time.strftime('%Y-%m-%d %H:%M UTC')} ({discord_time(start_time, 'F')}) "
+
+        # Schedule the maintenance for this server
+        result = await set_scheduled_maintenance(interaction.guild_id, start_time, end_time, "Manual")
+
+        message = (
+            f"✅ Maintenance scheduled for this server: {start_time.strftime('%Y-%m-%d %H:%M UTC')} ({discord_time(start_time, 'F')}) "
             f"to {end_time.strftime('%Y-%m-%d %H:%M UTC')} ({discord_time(end_time, 'F')}) ({duration_hours} hours)\n"
-            f"Announcement will be posted 30 minutes before start time."
+            f"The announcement is posted in <#{channel_id}>, and a reminder follows 30 minutes before the start."
         )
+        if not result["posted"]:
+            message += f"\n⚠️ I could not post in <#{channel_id}>. Check that I can view and send messages there."
+        await interaction.followup.send(message)
     except Exception as e:
         import logging
         logger = logging.getLogger(__name__)
@@ -286,7 +298,7 @@ async def schedulemaintenance_impl(interaction, start_date, start_hour, duration
 
 
 async def clearmaintenance_impl(interaction):
-    """Implementation of clearmaintenance command."""
+    """Implementation of clearmaintenance: clears THIS server's scheduled notice only."""
     # Defer immediately to prevent timeout
     try:
         await interaction.response.defer()
@@ -296,9 +308,12 @@ async def clearmaintenance_impl(interaction):
 
     try:
         from modules.maintenance import clear_scheduled_maintenance
-        
-        await clear_scheduled_maintenance()
-        await interaction.followup.send("✅ Scheduled maintenance notice cleared.")
+
+        cleared = await clear_scheduled_maintenance(interaction.guild_id)
+        if cleared:
+            await interaction.followup.send("✅ This server's scheduled maintenance notice was cleared.")
+        else:
+            await interaction.followup.send("ℹ️ This server has no scheduled maintenance notice to clear.", ephemeral=True)
     except Exception as e:
         import logging
         logger = logging.getLogger(__name__)
@@ -307,7 +322,7 @@ async def clearmaintenance_impl(interaction):
 
 
 async def forcemaintenance_impl(interaction, status):
-    """Implementation of forcemaintenance command."""
+    """Implementation of forcemaintenance: post a maintenance status update in THIS server's channel only."""
     # Defer immediately to prevent timeout
     try:
         await interaction.response.defer()
@@ -316,22 +331,41 @@ async def forcemaintenance_impl(interaction, status):
         return
 
     try:
-        from modules.maintenance import build_maintenance_embed, build_back_online_embed, post_maintenance_notification
+        from modules.maintenance import (
+            build_maintenance_embed, build_back_online_embed, get_steam_player_count,
+            maintenance_channel_for, post_maintenance_notification,
+        )
         from datetime import datetime, timezone
-        
-        # Post manual maintenance status update
-        if status.lower() == "down":
-            embed = await build_maintenance_embed(datetime.now(timezone.utc), player_count=18009)
-            embed.description = "CORRECTION: PUBG servers are still under maintenance. The earlier \"back online\" notification was incorrect due to a detection threshold issue. Maintenance detection has been corrected and will now remain active until player counts recover to normal levels."
-            await post_maintenance_notification(embed, scheduled=False)
-            await interaction.followup.send("✅ Maintenance status correction posted.")
-        elif status.lower() == "online":
-            embed = await build_back_online_embed(datetime.now(timezone.utc), "N/A", player_count=500000)
-            embed.description = "CORRECTION: PUBG servers are back online."
-            await post_maintenance_notification(embed, scheduled=False)
-            await interaction.followup.send("✅ Back online status correction posted.")
-        else:
+
+        wanted = status.lower().strip()
+        if wanted not in ("down", "online"):
             await interaction.followup.send("❌ Invalid status. Use 'down' or 'online'.", ephemeral=True)
+            return
+
+        guild_cfg = await storage.get_guild(interaction.guild_id)
+        channel_id = maintenance_channel_for(guild_cfg)
+        if channel_id is None:
+            await interaction.followup.send(
+                "❌ This server has no maintenance channel yet. Run /setmaintenancechannel in the channel where "
+                "maintenance notices should appear, then try again.", ephemeral=True)
+            return
+
+        # Post a manual status update, with the real Steam player count when it can be read
+        now = datetime.now(timezone.utc)
+        player_count = await get_steam_player_count()
+        if wanted == "down":
+            embed = await build_maintenance_embed(now, player_count=player_count)
+            embed.description = "PUBG servers are under maintenance. (Posted manually by a member of this server.)"
+        else:
+            embed = await build_back_online_embed(now, "N/A", player_count=player_count)
+            embed.description = "PUBG servers are back online. (Posted manually by a member of this server.)"
+
+        result = await post_maintenance_notification(embed, scheduled=False, guild_id=interaction.guild_id)
+        if result["posted"]:
+            await interaction.followup.send(f"✅ Maintenance status posted in <#{channel_id}>.")
+        else:
+            await interaction.followup.send(
+                f"⚠️ I could not post in <#{channel_id}>. Check that I can view and send messages there.", ephemeral=True)
     except Exception as e:
         import logging
         logger = logging.getLogger(__name__)

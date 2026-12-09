@@ -97,6 +97,7 @@ _DEFAULT_GUILD = {
     "protected_players": [],  # list of PUBG player names protected from inactivity removal
     "manual_inactive_dates": {},  # normalize_player_name(pubg_name) -> {"date": iso_date, "set_at": iso_timestamp}
     "inactive_since_dates": {},  # normalize_player_name(pubg_name) -> iso moment the player left the 14-day window (last match + 14 days)
+    "scheduled_maintenance": None,  # this server's own scheduled maintenance notice: {"start_time", "end_time", "source", "reminded"} (ISO times)
     "leadership_protected": {},  # normalize_player_name -> {"name", "role": "Leader"|"Manager", "set_at"}; clan leaders and managers
     "temporary_protected_players": {},  # normalize_player_name -> {"name", "set_at", "until" (iso or None), "reason"}; see modules/protection.py
     "last_seen_at": {},  # normalize_player_name(pubg_name) -> iso time of the player's latest known match (only ever moves forward)

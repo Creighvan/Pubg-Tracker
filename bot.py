@@ -1042,24 +1042,24 @@ async def setscheduledmaintenancechannel(interaction: discord.Interaction):
 
 
 def _log_maintenance_command(interaction: discord.Interaction, name: str):
-    """These three commands are open to everyone in every server but act on ALL servers, so say who used them."""
+    """These three commands are open to everyone in every server; each one only affects the server it is used in. Log who used it."""
     logger.info(f"[maintenance] /{name} used by {interaction.user} ({interaction.user.id}) in guild {interaction.guild_id}")
 
 
-@bot.tree.command(description="Schedule a PUBG server maintenance notice (posts to every server's maintenance channel)")
+@bot.tree.command(description="Schedule a PUBG maintenance notice for this server (posted in its maintenance channel)")
 @app_commands.describe(start_date="Start date (YYYY-MM-DD UTC)", start_hour="Start hour (0-23 UTC)", duration_hours="Duration in hours (e.g., 8.5)")
 async def schedulemaintenance(interaction: discord.Interaction, start_date: str, start_hour: app_commands.Range[int, 0, 23], duration_hours: float):
     _log_maintenance_command(interaction, "schedulemaintenance")
     await schedulemaintenance_impl(interaction, start_date, start_hour, duration_hours)
 
 
-@bot.tree.command(description="Clear the scheduled maintenance notice (for every server)")
+@bot.tree.command(description="Clear this server's scheduled maintenance notice")
 async def clearmaintenance(interaction: discord.Interaction):
     _log_maintenance_command(interaction, "clearmaintenance")
     await clearmaintenance_impl(interaction)
 
 
-@bot.tree.command(description="Post a maintenance status correction (down/online) to every server's maintenance channel")
+@bot.tree.command(description="Post a maintenance status update (down/online) in this server's maintenance channel")
 @app_commands.describe(status="Status to post: 'down' or 'online'")
 async def forcemaintenance(interaction: discord.Interaction, status: str):
     _log_maintenance_command(interaction, "forcemaintenance")

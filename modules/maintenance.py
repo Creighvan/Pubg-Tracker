@@ -38,7 +38,6 @@ MAINTENANCE_STATE = {
     "consecutive_failures": 0,
     "consecutive_successes": 0,
     "last_check": None,
-    "scheduled_maintenance": None,  # {start_time, end_time, announced}
 }
 
 # Debounce thresholds
@@ -76,17 +75,9 @@ def _str_to_dt(value):
 def _save_state():
     """Write the parts of MAINTENANCE_STATE that must survive a restart."""
     try:
-        scheduled = MAINTENANCE_STATE.get("scheduled_maintenance")
         data = {
             "is_maintenance": bool(MAINTENANCE_STATE["is_maintenance"]),
             "down_since": _dt_to_str(MAINTENANCE_STATE["down_since"]),
-            "scheduled_maintenance": None if not scheduled else {
-                "start_time": _dt_to_str(scheduled["start_time"]),
-                "end_time": _dt_to_str(scheduled["end_time"]),
-                "source": scheduled.get("source", "Manual"),
-                "announced": bool(scheduled.get("announced")),
-                "reminded": bool(scheduled.get("reminded")),
-            },
         }
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -107,20 +98,12 @@ def _load_state():
         MAINTENANCE_STATE["down_since"] = _str_to_dt(data.get("down_since"))
         if MAINTENANCE_STATE["is_maintenance"] and MAINTENANCE_STATE["down_since"] is None:
             MAINTENANCE_STATE["down_since"] = datetime.now(timezone.utc)
-        sched = data.get("scheduled_maintenance")
-        if sched:
-            start, end = _str_to_dt(sched.get("start_time")), _str_to_dt(sched.get("end_time"))
-            if start and end:
-                MAINTENANCE_STATE["scheduled_maintenance"] = {
-                    "start_time": start, "end_time": end,
-                    "source": sched.get("source", "Manual"),
-                    "announced": bool(sched.get("announced")),
-                    "reminded": bool(sched.get("reminded")),
-                }
+        if data.get("scheduled_maintenance"):
+            logger.warning("[maintenance] Ignoring a shared schedule saved by an older version: each server now "
+                           "keeps its own schedule (set with /schedulemaintenance)")
         logger.info(
             f"[maintenance] Restored state: is_maintenance={MAINTENANCE_STATE['is_maintenance']}, "
-            f"down_since={MAINTENANCE_STATE['down_since']}, "
-            f"scheduled={'yes' if MAINTENANCE_STATE['scheduled_maintenance'] else 'no'}"
+            f"down_since={MAINTENANCE_STATE['down_since']}"
         )
     except Exception as e:
         logger.error(f"[maintenance] Could not load maintenance state (starting fresh): {e}")
@@ -289,77 +272,119 @@ async def check_steam_news():
         return False, None, None, None
 
 
-async def set_scheduled_maintenance(start_time: datetime, end_time: datetime, source: str = "Manual"):
+async def set_scheduled_maintenance(guild_id: int, start_time: datetime, end_time: datetime, source: str = "Manual") -> dict:
+    """Schedule a maintenance notice for ONE server and announce it in that server's channel.
+
+    Each server is responsible for its own notices: nothing is posted to, or changed in, any other server.
+    Returns {"posted", "skipped", "failed"} for the announcement.
     """
-    Set a scheduled maintenance notice.
-    Posts notification to all configured maintenance channels.
-    """
-    global MAINTENANCE_STATE
-    
-    MAINTENANCE_STATE["scheduled_maintenance"] = {
-        "start_time": start_time,
-        "end_time": end_time,
-        "announced": True,
+    entry = {
+        "start_time": start_time.isoformat(),
+        "end_time": end_time.isoformat(),
+        "source": source,
         "reminded": False,
-        "source": source
     }
-    _save_state()
-    
+
+    def modifier(guild):
+        guild["scheduled_maintenance"] = entry
+
+    await storage.modify_guild(guild_id, modifier)
     embed = await build_scheduled_maintenance_embed(start_time, end_time, source)
-    await post_maintenance_notification(embed, scheduled=True)
-
-    logger.info(f"[maintenance] Scheduled maintenance announced: {start_time} UTC to {end_time} UTC")
-
-
-async def clear_scheduled_maintenance():
-    """Clear any scheduled maintenance notice."""
-    global MAINTENANCE_STATE
-    MAINTENANCE_STATE["scheduled_maintenance"] = None
-    _save_state()
-    logger.info("[maintenance] Scheduled maintenance cleared")
+    result = await post_maintenance_notification(embed, scheduled=True, guild_id=guild_id)
+    logger.info(f"[maintenance] Guild {guild_id}: scheduled maintenance {start_time} -> {end_time} ({result})")
+    return result
 
 
-async def post_maintenance_notification(embed: discord.Embed, scheduled: bool = False):
-    """Post maintenance notification to all configured channels."""
+async def clear_scheduled_maintenance(guild_id: int) -> bool:
+    """Clear ONE server's scheduled maintenance notice. Returns True if it had one."""
+    result = {"cleared": False}
+
+    def modifier(guild):
+        if guild.get("scheduled_maintenance"):
+            guild["scheduled_maintenance"] = None
+            result["cleared"] = True
+
+    await storage.modify_guild(guild_id, modifier)
+    if result["cleared"]:
+        logger.info(f"[maintenance] Guild {guild_id}: scheduled maintenance cleared")
+    return result["cleared"]
+
+
+def maintenance_channel_for(guild_cfg: dict, scheduled: bool = False):
+    """The channel a server's maintenance notices go to (scheduled notices may use their own channel)."""
+    if scheduled:
+        return guild_cfg.get("scheduled_maintenance_channel_id") or guild_cfg.get("maintenance_channel_id")
+    return guild_cfg.get("maintenance_channel_id")
+
+
+async def post_maintenance_notification(embed: discord.Embed, scheduled: bool = False, guild_id: int | None = None) -> dict:
+    """Post a maintenance notice.
+
+    With a guild_id it goes to that ONE server's channel (the commands people run). With no guild_id it
+    goes to every server that set a maintenance channel (the bot's own automatic "PUBG is down" and
+    "back online" notices, which every opted-in server receives).
+    Returns {"posted", "skipped", "failed"}.
+    """
     # Same channel lookup the scheduled reports use (cache first, then Discord's
     # REST API), so a channel that is missing from the cache is still found.
     from modules.scheduler import _get_channel_cached
 
     posted = skipped = failed = 0
+    targets = [guild_id] if guild_id is not None else await storage.all_guild_ids()
 
-    for guild_id in await storage.all_guild_ids():
-        guild_cfg = await storage.get_guild(guild_id)
-        
-        # Use scheduled maintenance channel for scheduled notices, regular channel for status updates
-        if scheduled:
-            channel_id = guild_cfg.get("scheduled_maintenance_channel_id")
-            # Fall back to regular maintenance channel if scheduled channel not set
-            if channel_id is None:
-                channel_id = guild_cfg.get("maintenance_channel_id")
-        else:
-            channel_id = guild_cfg.get("maintenance_channel_id")
-        
+    for target in targets:
+        guild_cfg = await storage.get_guild(target)
+        channel_id = maintenance_channel_for(guild_cfg, scheduled)
         if channel_id is None:
             continue  # this server has no maintenance channel set
 
-        channel = await _get_channel_cached(channel_id, guild_id)
+        channel = await _get_channel_cached(channel_id, target)
         if channel is None:
             skipped += 1
             logger.warning(
-                f"[maintenance] Guild {guild_id}: channel {channel_id} not found or inaccessible, "
+                f"[maintenance] Guild {target}: channel {channel_id} not found or inaccessible, "
                 f"skipping notification (scheduled={scheduled})"
             )
             continue
-        
+
         try:
             await channel.send(embed=embed)
             posted += 1
-            logger.info(f"[maintenance] Posted notification to guild {guild_id} (scheduled={scheduled})")
+            logger.info(f"[maintenance] Posted notification to guild {target} (scheduled={scheduled})")
         except Exception as e:
             failed += 1
-            logger.error(f"[maintenance] Failed to post notification to guild {guild_id}: {e}")
+            logger.error(f"[maintenance] Failed to post notification to guild {target}: {e}")
 
     logger.info(f"[maintenance] Notification finished: {posted} posted, {skipped} skipped, {failed} failed (scheduled={scheduled})")
+    return {"posted": posted, "skipped": skipped, "failed": failed}
+
+
+async def _process_scheduled_reminders(now: datetime):
+    """For every server with a scheduled notice: one reminder 30 minutes before it starts, and
+    forget the schedule an hour after it ends. Each server is handled on its own."""
+    for guild_id in await storage.all_guild_ids():
+        try:
+            schedule = (await storage.get_guild(guild_id)).get("scheduled_maintenance")
+            if not schedule:
+                continue
+            start_time, end_time = _str_to_dt(schedule.get("start_time")), _str_to_dt(schedule.get("end_time"))
+            if start_time is None or end_time is None:
+                await clear_scheduled_maintenance(guild_id)           # unreadable entry
+                continue
+            if not schedule.get("reminded") and start_time - timedelta(minutes=30) <= now < start_time:
+                def mark(guild):
+                    if guild.get("scheduled_maintenance"):
+                        guild["scheduled_maintenance"]["reminded"] = True
+
+                await storage.modify_guild(guild_id, mark)
+                logger.info(f"[maintenance] Guild {guild_id}: posting 'starting soon' reminder for {start_time} UTC")
+                reminder = await build_scheduled_maintenance_embed(start_time, end_time, schedule.get("source", "Manual"), reminder=True)
+                await post_maintenance_notification(reminder, scheduled=True, guild_id=guild_id)
+            elif now > end_time + timedelta(hours=1):
+                logger.info(f"[maintenance] Guild {guild_id}: scheduled maintenance window is over, clearing it")
+                await clear_scheduled_maintenance(guild_id)
+        except Exception as e:
+            logger.error(f"[maintenance] Guild {guild_id}: schedule check failed: {e}", exc_info=True)
 
 
 async def calculate_downtime(maintenance_start: datetime) -> str:
@@ -423,22 +448,9 @@ async def _maintenance_tick():
 
     logger.info(f"[auto_maintenance_check] Running at {now.strftime('%Y-%m-%d %H:%M:%S UTC')}")
     
-    # Scheduled maintenance: one "starting soon" reminder within 30 minutes of the
-    # start, then forget the schedule once it is over.
-    scheduled = MAINTENANCE_STATE.get("scheduled_maintenance")
-    if scheduled:
-        start_time, end_time = scheduled["start_time"], scheduled["end_time"]
-        if not scheduled.get("reminded") and start_time - timedelta(minutes=30) <= now < start_time:
-            scheduled["reminded"] = True
-            _save_state()
-            logger.info(f"[maintenance] Posting 'starting soon' reminder for {start_time} UTC")
-            reminder = await build_scheduled_maintenance_embed(start_time, end_time, scheduled.get("source", "Manual"), reminder=True)
-            await post_maintenance_notification(reminder, scheduled=True)
-        elif now > end_time + timedelta(hours=1):
-            logger.info("[maintenance] Scheduled maintenance window is over, clearing it")
-            MAINTENANCE_STATE["scheduled_maintenance"] = None
-            _save_state()
-    
+    # Each server's own scheduled notice: reminder shortly before it starts, then clean up
+    await _process_scheduled_reminders(now)
+
     # Check current status
     is_down, steam_count = await check_maintenance_status()
     
