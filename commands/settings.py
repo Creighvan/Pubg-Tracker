@@ -391,8 +391,79 @@ async def setstatuschannel_impl(interaction):
     await interaction.followup.send(translations.get_translation(lang, "status_channel_set", channel=interaction.channel.mention))
 
 
-async def setauditchannel_impl(interaction, admin_ids):
-    """Implementation of setauditchannel command."""
+class _AuditTarget:
+    """Lets an audit command act on a different server than the one it was typed in.
+
+    Everything about who asked and where to reply stays the real interaction; only the server
+    (and for /setauditchannel, the channel) the command works on is swapped.
+    """
+
+    def __init__(self, interaction, guild, channel=None):
+        self._interaction = interaction
+        self.guild = guild
+        self.guild_id = guild.id
+        self.channel = channel if channel is not None else interaction.channel
+        self.channel_id = channel.id if channel is not None else interaction.channel_id
+
+    def __getattr__(self, name):
+        return getattr(self._interaction, name)
+
+
+def _retarget_audit(interaction, server_id=None, channel_id=None, needs_channel=False):
+    """Work out which server (and channel) an audit command should act on.
+
+    Returns (interaction_to_use, error_message). With no server_id and no channel_id nothing changes:
+    the command acts on the server it was typed in, exactly as before. IDs arrive as text because
+    Discord's number options cannot hold a full server ID.
+    """
+    if not server_id and not channel_id:
+        return interaction, None
+
+    guild = interaction.guild
+    if server_id:
+        try:
+            wanted = int(str(server_id).strip())
+        except ValueError:
+            return interaction, "❌ server_id must be the numeric ID of a server (turn on Developer Mode, right-click the server, Copy Server ID)."
+        guild = interaction.client.get_guild(wanted)
+        if guild is None:
+            return interaction, f"❌ I am not in a server with ID {wanted}."
+
+    channel = None
+    if needs_channel:
+        if not channel_id:
+            return interaction, "❌ To set another server's audit channel, give both server_id and channel_id."
+        try:
+            wanted_channel = int(str(channel_id).strip())
+        except ValueError:
+            return interaction, "❌ channel_id must be the numeric ID of a channel (right-click the channel, Copy Channel ID)."
+        channel = guild.get_channel(wanted_channel)
+        if channel is None or not hasattr(channel, "send"):
+            return interaction, f"❌ I can't find a text channel with ID {wanted_channel} in {guild.name}."
+        me = guild.me
+        if me is None or not channel.permissions_for(me).send_messages:
+            return interaction, (f"❌ I can't post in #{channel.name} ({guild.name}). "
+                                 "Give me View Channel and Send Messages there first.")
+    return _AuditTarget(interaction, guild, channel), None
+
+
+def _audit_prefix(interaction) -> str:
+    """When an audit command acted on ANOTHER server, say which one in the reply."""
+    return f"**{interaction.guild.name}**: " if isinstance(interaction, _AuditTarget) else ""
+
+
+async def _report_audit_problem(interaction, message):
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+    await interaction.followup.send(message, ephemeral=True)
+
+
+async def setauditchannel_impl(interaction, admin_ids, server_id=None, channel_id=None):
+    """Implementation of setauditchannel command (this channel, or another server's channel by ID)."""
+    interaction, problem = _retarget_audit(interaction, server_id, channel_id, needs_channel=True)
+    if problem:
+        await _report_audit_problem(interaction, problem)
+        return
     # User is already authorized by the decorator check
     # The command wrapper in bot.py already deferred (ephemeral); only defer if called directly
     if not interaction.response.is_done():
@@ -405,14 +476,18 @@ async def setauditchannel_impl(interaction, admin_ids):
         def modifier(guild_cfg):
             guild_cfg["audit_channel_id"] = interaction.channel_id
         await storage.modify_guild(interaction.guild_id, modifier)
-        await interaction.followup.send(translations.get_translation(lang, "audit_channel_set", channel=interaction.channel.mention))
+        await interaction.followup.send(_audit_prefix(interaction) + translations.get_translation(lang, "audit_channel_set", channel=interaction.channel.mention))
     except Exception as e:
         logger.error(f"Error in setauditchannel_impl: {e}", exc_info=True)
         await interaction.followup.send(f"❌ An error occurred: {str(e)}", ephemeral=True)
 
 
-async def clearauditchannel_impl(interaction, admin_ids):
+async def clearauditchannel_impl(interaction, admin_ids, server_id=None):
     """Implementation of clearauditchannel command."""
+    interaction, problem = _retarget_audit(interaction, server_id)
+    if problem:
+        await _report_audit_problem(interaction, problem)
+        return
     # User is already authorized by the decorator check
     # The command wrapper in bot.py already deferred (ephemeral); only defer if called directly
     if not interaction.response.is_done():
@@ -425,14 +500,18 @@ async def clearauditchannel_impl(interaction, admin_ids):
         def modifier(guild_cfg):
             guild_cfg["audit_channel_id"] = None
         await storage.modify_guild(interaction.guild_id, modifier)
-        await interaction.followup.send(translations.get_translation(lang, "audit_channel_cleared"))
+        await interaction.followup.send(_audit_prefix(interaction) + translations.get_translation(lang, "audit_channel_cleared"))
     except Exception as e:
         logger.error(f"Error in clearauditchannel_impl: {e}", exc_info=True)
         await interaction.followup.send(f"❌ An error occurred: {str(e)}", ephemeral=True)
 
 
-async def showauditconfig_impl(interaction, admin_ids):
+async def showauditconfig_impl(interaction, admin_ids, server_id=None):
     """Implementation of showauditconfig command."""
+    interaction, problem = _retarget_audit(interaction, server_id)
+    if problem:
+        await _report_audit_problem(interaction, problem)
+        return
     # User is already authorized by the decorator check
     # The command wrapper in bot.py already deferred (ephemeral); only defer if called directly
     if not interaction.response.is_done():
@@ -447,10 +526,10 @@ async def showauditconfig_impl(interaction, admin_ids):
             channel = interaction.guild.get_channel(audit_channel_id)
             channel_name = channel.mention if channel else translations.get_translation(lang, "unknown_deleted")
             await interaction.followup.send(
-                f"{translations.get_translation(lang, 'custom_audit_channel')} {channel_name} (ID: {audit_channel_id})"
+                f"{_audit_prefix(interaction)}{translations.get_translation(lang, 'custom_audit_channel')} {channel_name} (ID: {audit_channel_id})"
             )
         else:
-            await interaction.followup.send(translations.get_translation(lang, "using_central_audit"))
+            await interaction.followup.send(_audit_prefix(interaction) + translations.get_translation(lang, "using_central_audit"))
     except Exception as e:
         logger.error(f"Error in showauditconfig_impl: {e}", exc_info=True)
         await interaction.followup.send(f"❌ An error occurred: {str(e)}", ephemeral=True)

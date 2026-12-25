@@ -1,55 +1,11 @@
 """
 Historical data storage for trend tracking and analytics.
 
-Stores:
-- Daily player snapshots (matches, kills, wins, K/D, etc.)
-- Match history with participant tracking
-- Clan match participants (for chemistry analytics)
-- Achievement milestones
-- Streaks
+Stores daily player snapshots (matches, kills, wins, K/D, survival level, ranked points, ...) in a
+separate JSON file (history.json) to avoid bloating the main data.json with historical records.
 
-Data is kept in a separate JSON file (history.json) to avoid bloating
-the main data.json with historical records.
-
-ARCHITECTURAL DECISIONS (Integrity Audit):
-
-1. Canonical Identity:
-   - player_id (PUBG account ID) is the canonical identity
-   - player_name is presentation data only
-   - This handles PUBG name changes correctly
-
-2. Teammate Identification:
-   - Critical invariant: match_id + team_id → actual teammates in that match
-   - team_id is NOT globally unique (team7 in match A ≠ team7 in match B)
-   - Missing team_id = unknown relationship, NOT opponents
-   - This prevents false chemistry from incomplete data
-
-3. Idempotency:
-   - record_clan_participant() checks (match_id, player_id) before inserting
-   - Re-processing the same match does not create duplicates
-   - Essential for scheduled jobs and historical backfill
-
-4. Historical Data Semantics:
-   - Old match_history records without team_id = unknown, not "never teammates"
-   - Chemistry commands must distinguish:
-     - 0 shared matches (never played together)
-     - 0 usable matches (missing team data)
-   - is_tracked = "was tracked when recorded", not "currently tracked"
-   - Historical facts are preserved even if clan membership changes
-
-5. Data Flow:
-   PUBG match → participant_details (immutable facts)
-                → clan membership (current interpretation)
-                → analytics layer (chemistry, bestduo, bestsquad)
-
-6. Safety Rules:
-   - Missing team_id → no chemistry (conservative)
-   - Partial data → no fabricated relationships
-   - Historical backfill → unknown ≠ opponent
-   - Name changes → player_id wins
-   - Duplicate processing → idempotent
-
-This dataset is frozen pending chemistry command implementation.
+Player identity: the PUBG account ID (player_id) is the canonical identity; the player name is only
+presentation data and can change.
 """
 
 import asyncio
@@ -57,7 +13,6 @@ import json
 import logging
 import os
 from datetime import datetime, timezone, timedelta
-from typing import Optional
 
 from modules.utils import normalize_player_name
 
@@ -68,7 +23,6 @@ _lock = asyncio.Lock()
 
 # Maximum history to retain (days)
 MAX_DAILY_SNAPSHOTS = 90  # 3 months
-MAX_MATCH_HISTORY = 1000  # matches per guild
 
 _DEFAULT_HISTORY = {
     # guild_id -> {
@@ -94,45 +48,6 @@ _DEFAULT_HISTORY = {
     #       }
     #     }
     #   },
-    #   "match_history": [
-    #     {
-    #       "match_id": str,
-    #       "date": "YYYY-MM-DD",
-    #       "timestamp": ISO timestamp,
-    #       "map": str,
-    #       "game_mode": str,
-    #       "participants": [normalize_player_name],  # Legacy - list of names
-    #       "participant_details": [  # New - detailed participant data
-    #         {
-    #           "player_id": str,
-    #           "player_name": str,
-    #           "team_id": Optional[str],
-    #           "kills": int,
-    #           "damage": float,
-    #           "placement": int,
-    #         }
-    #       ],
-    #       "outside_teammates": [str],  # non-tracked player names
-    #       "is_win": bool,
-    #       "placement": int,
-    #       "total_kills": int,
-    #       "total_damage": float,
-    #     }
-    #   ],
-    #   "clan_participants": [  # Canonical clan match participant dataset
-    #     {
-    #       "match_id": str,
-    #       "player_id": str,
-    #       "player_name": str,
-    #       "team_id": Optional[str],
-    #       "map": str,
-    #       "placement": int,
-    #       "kills": int,
-    #       "damage": float,
-    #       "created_at": ISO timestamp,
-    #       "is_tracked": bool,  # Whether this player is in the clan roster
-    #     }
-    #   ],
     # }
 }
 
@@ -172,7 +87,6 @@ async def get_guild_history(guild_id: int) -> dict:
         if guild_id_str not in data:
             data[guild_id_str] = {
                 "daily_snapshots": {},
-                "match_history": [],
             }
             _save_history(data)
         return data[guild_id_str]
@@ -209,7 +123,6 @@ async def record_daily_snapshot(
         if guild_id_str not in data:
             data[guild_id_str] = {
                 "daily_snapshots": {},
-                "match_history": [],
             }
 
         if "daily_snapshots" not in data[guild_id_str]:
@@ -259,392 +172,6 @@ async def get_player_snapshots(
         # Sort chronologically
         snapshots.sort(key=lambda x: x["date"])
         return snapshots
-
-
-async def record_match(
-    guild_id: int,
-    match_id: str,
-    date: str,
-    timestamp: str,
-    map_name: str,
-    game_mode: str,
-    participants: list[str],  # normalized player names
-    outside_teammates: list[str],  # non-tracked names
-    is_win: bool,
-    placement: int,
-    total_kills: int,
-    total_damage: float,
-) -> None:
-    """Record a match with participant tracking."""
-    async with _lock:
-        data = _load_history()
-        guild_id_str = str(guild_id)
-
-        if guild_id_str not in data:
-            data[guild_id_str] = {
-                "daily_snapshots": {},
-                "match_history": [],
-            }
-
-        if "match_history" not in data[guild_id_str]:
-            data[guild_id_str]["match_history"] = []
-
-        # Check if match already recorded
-        match_history = data[guild_id_str]["match_history"]
-        for match in match_history:
-            if match.get("match_id") == match_id:
-                return  # Already recorded
-
-        # Add new match
-        match_history.append({
-            "match_id": match_id,
-            "date": date,
-            "timestamp": timestamp,
-            "map": map_name,
-            "game_mode": game_mode,
-            "participants": participants,
-            "outside_teammates": outside_teammates,
-            "is_win": is_win,
-            "placement": placement,
-            "total_kills": total_kills,
-            "total_damage": total_damage,
-        })
-
-        # Trim old matches beyond retention
-        if len(match_history) > MAX_MATCH_HISTORY:
-            data[guild_id_str]["match_history"] = match_history[-MAX_MATCH_HISTORY:]
-
-        _save_history(data)
-        logger.info(f"Recorded match {match_id} for guild {guild_id}: {len(participants)} participants")
-
-
-async def record_clan_participant(
-    guild_id: int,
-    match_id: str,
-    player_id: str,
-    player_name: str,
-    team_id: Optional[str],
-    map_name: str,
-    placement: int,
-    kills: int,
-    damage: float,
-    created_at: str,
-    is_tracked: bool,
-) -> None:
-    """
-    Record a clan match participant with team identification for chemistry analytics.
-
-    This is the canonical participant dataset that enables:
-    - /clanmatches
-    - /chemistry
-    - Squad win rates
-    - Common teammates
-    - Team-specific Chicken Dinner stats
-
-    The critical relationship is: match_id + team_id → actual teammates in that match
-
-    IDEMPOTENCY:
-    - Checks (match_id, player_id) before inserting
-    - Re-processing the same match does not create duplicates
-    - Essential for scheduled jobs and historical backfill
-
-    SEMANTICS:
-    - player_id: Canonical identity (PUBG account ID)
-    - player_name: Presentation data only (handles name changes)
-    - team_id: Team identifier within the match (NOT globally unique)
-    - is_tracked: "Was tracked when this match was recorded" (NOT "currently tracked")
-                Historical facts are preserved even if clan membership changes
-
-    SAFETY:
-    - Missing team_id = unknown relationship, NOT opponents
-    - Partial data = no fabricated relationships
-    - Historical backfill = unknown ≠ opponent
-    """
-    async with _lock:
-        data = _load_history()
-        guild_id_str = str(guild_id)
-
-        if guild_id_str not in data:
-            data[guild_id_str] = {
-                "daily_snapshots": {},
-                "match_history": [],
-                "clan_participants": [],
-            }
-
-        if "clan_participants" not in data[guild_id_str]:
-            data[guild_id_str]["clan_participants"] = []
-
-        # Check if this participant already recorded for this match
-        clan_participants = data[guild_id_str]["clan_participants"]
-        for participant in clan_participants:
-            if participant.get("match_id") == match_id and participant.get("player_id") == player_id:
-                return  # Already recorded (idempotent)
-
-        # Add new participant
-        clan_participants.append({
-            "match_id": match_id,
-            "player_id": player_id,
-            "player_name": player_name,
-            "team_id": team_id,
-            "map": map_name,
-            "placement": placement,
-            "kills": kills,
-            "damage": damage,
-            "created_at": created_at,
-            "is_tracked": is_tracked,
-        })
-
-        # Trim old participants (use same retention as match history)
-        if len(clan_participants) > MAX_MATCH_HISTORY * 4:  # Assume ~4 players per match
-            data[guild_id_str]["clan_participants"] = clan_participants[-(MAX_MATCH_HISTORY * 4):]
-
-        _save_history(data)
-        logger.info(f"Recorded clan participant {player_name} for match {match_id} in guild {guild_id}")
-
-
-async def get_clan_participants(
-    guild_id: int,
-    days: Optional[int] = None,
-    player_filter: Optional[str] = None,
-    tracked_only: bool = True,
-) -> list[dict]:
-    """
-    Get clan match participants for analytics.
-
-    Args:
-        guild_id: Discord guild ID
-        days: Optional time filter (None = all history)
-        player_filter: Optional player name filter
-        tracked_only: If True, only return tracked clan members
-
-    Returns:
-        List of participant records with team_id for chemistry analysis
-    """
-    async with _lock:
-        data = _load_history()
-        guild_id_str = str(guild_id)
-
-        if guild_id_str not in data:
-            return []
-
-        clan_participants = data[guild_id_str].get("clan_participants", [])
-
-        # Apply filters
-        if days is not None:
-            cutoff_date = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-            clan_participants = [p for p in clan_participants if p.get("created_at", "") >= cutoff_date]
-
-        if player_filter is not None:
-            normalized = normalize_player_name(player_filter)
-            clan_participants = [p for p in clan_participants if normalize_player_name(p.get("player_name", "")) == normalized]
-
-        if tracked_only:
-            clan_participants = [p for p in clan_participants if p.get("is_tracked", False)]
-
-        return clan_participants
-
-
-def are_teammates(participant_a: dict, participant_b: dict) -> bool:
-    """
-    Determine if two participants were teammates in the same match.
-
-    CRITICAL INVARIANT: match_id + team_id → actual teammates in that match
-
-    IMPORTANT: team_id is NOT globally unique
-    - team7 in match A ≠ team7 in match B
-    - Must check BOTH match_id AND team_id
-
-    MISSING DATA HANDLING:
-    - Missing team_id = unknown relationship, NOT opponents
-    - Conservative approach: if unsure, not teammates
-    - This prevents false chemistry from incomplete data
-
-    HISTORICAL DATA:
-    - Old matches without team_id = unknown, not "never teammates"
-    - Chemistry commands must distinguish:
-      - 0 shared matches (never played together)
-      - 0 usable matches (missing team data)
-
-    Args:
-        participant_a: First participant record
-        participant_b: Second participant record
-
-    Returns:
-        True if same match AND same team_id, False otherwise
-    """
-    # Must be same match
-    if participant_a.get("match_id") != participant_b.get("match_id"):
-        return False
-
-    # Must have valid team_ids
-    team_a = participant_a.get("team_id")
-    team_b = participant_b.get("team_id")
-
-    if not team_a or not team_b:
-        return False
-
-    # Must be same team
-    return team_a == team_b
-
-
-async def get_teammate_pairs(
-    guild_id: int,
-    days: Optional[int] = None,
-    min_matches: int = 1,
-) -> dict:
-    """
-    Get all teammate pairs and their match history for chemistry analytics.
-
-    DISTINCTION PRESERVED:
-    - shared_matches: Both players appeared in the same match
-    - usable_shared_matches: Both have valid team data
-    - same_team_matches: Confirmed teammates (same match + same team_id)
-    This preserves the unknown vs zero distinction from the integrity audit.
-
-    Returns:
-        Dict where key is "player1_player2" (sorted alphabetically) and value is:
-        {
-            "shared_matches": int,        # Both appeared in match
-            "usable_shared_matches": int,  # Both have team data
-            "same_team_matches": int,      # Confirmed teammates
-            "wins": int,
-            "top10": int,
-            "combined_kills": int,
-            "combined_damage": float,
-            "avg_placement": float,
-            "win_rate": float,
-            "player_a_kills": int,
-            "player_b_kills": int,
-            "last_played": str,  # ISO timestamp
-        }
-    """
-    participants = await get_clan_participants(guild_id, days=days, tracked_only=True)
-
-    # Group by match
-    matches: dict[str, list[dict]] = {}
-    for p in participants:
-        match_id = p.get("match_id")
-        if match_id not in matches:
-            matches[match_id] = []
-        matches[match_id].append(p)
-
-    # Find all pairs (shared matches) and track team confirmation
-    pairs: dict[str, dict] = {}
-
-    for match_id, match_participants in matches.items():
-        # Group by team
-        teams: dict[str, list[dict]] = {}
-        for p in match_participants:
-            team_id = p.get("team_id")
-            if team_id:
-                if team_id not in teams:
-                    teams[team_id] = []
-                teams[team_id].append(p)
-
-        # Generate all pairs (all participants in match, regardless of team)
-        # This tracks shared_matches first
-        for i in range(len(match_participants)):
-            for j in range(i + 1, len(match_participants)):
-                p1 = match_participants[i]
-                p2 = match_participants[j]
-
-                # Create pair key (sorted alphabetically)
-                names = sorted([p1.get("player_name", ""), p2.get("player_name", "")])
-                pair_key = f"{names[0]}_{names[1]}"
-
-                if pair_key not in pairs:
-                    pairs[pair_key] = {
-                        "shared_matches": 0,
-                        "usable_shared_matches": 0,
-                        "same_team_matches": 0,
-                        "wins": 0,
-                        "top10": 0,
-                        "combined_kills": 0,
-                        "combined_damage": 0.0,
-                        "placements": [],
-                        "player_a_kills": 0,
-                        "player_b_kills": 0,
-                        "last_played": None,
-                    }
-
-                # Always count as shared match
-                pairs[pair_key]["shared_matches"] += 1
-
-                # Check if both have team data (usable)
-                if p1.get("team_id") and p2.get("team_id"):
-                    pairs[pair_key]["usable_shared_matches"] += 1
-
-                    # Check if same team (confirmed teammates)
-                    if p1.get("team_id") == p2.get("team_id"):
-                        pairs[pair_key]["same_team_matches"] += 1
-                        pairs[pair_key]["combined_kills"] += p1.get("kills", 0) + p2.get("kills", 0)
-                        pairs[pair_key]["combined_damage"] += p1.get("damage", 0) + p2.get("damage", 0)
-
-                        placement = p1.get("placement", 0)
-                        pairs[pair_key]["placements"].append(placement)
-
-                        if placement == 1:
-                            pairs[pair_key]["wins"] += 1
-                        if placement <= 10:
-                            pairs[pair_key]["top10"] += 1
-
-                        # Track individual kills per player
-                        pairs[pair_key]["player_a_kills"] += p1.get("kills", 0)
-                        pairs[pair_key]["player_b_kills"] += p2.get("kills", 0)
-
-                        # Update last played time
-                        created_at = p1.get("created_at")
-                        if created_at:
-                            if pairs[pair_key]["last_played"] is None or created_at > pairs[pair_key]["last_played"]:
-                                pairs[pair_key]["last_played"] = created_at
-
-    # Calculate derived stats (only from confirmed same_team_matches)
-    for pair_key, stats in pairs.items():
-        same_team_matches = stats["same_team_matches"]
-        
-        if same_team_matches >= min_matches:
-            stats["win_rate"] = (stats["wins"] / same_team_matches * 100) if same_team_matches > 0 else 0
-            stats["avg_placement"] = (sum(stats["placements"]) / len(stats["placements"])) if stats["placements"] else 0
-            stats["avg_combined_kills"] = (stats["combined_kills"] / same_team_matches) if same_team_matches > 0 else 0
-            stats["avg_combined_damage"] = (stats["combined_damage"] / same_team_matches) if same_team_matches > 0 else 0
-        else:
-            stats["win_rate"] = 0
-            stats["avg_placement"] = 0
-            stats["avg_combined_kills"] = 0
-            stats["avg_combined_damage"] = 0
-
-    return pairs
-
-
-async def get_guild_matches(
-    guild_id: int,
-    days: int = 7,
-    player_filter: Optional[str] = None,
-) -> list[dict]:
-    """
-    Get matches for a guild over the last N days.
-
-    If player_filter is provided, only return matches where that player participated.
-    """
-    async with _lock:
-        data = _load_history()
-        guild_id_str = str(guild_id)
-
-        if guild_id_str not in data:
-            return []
-
-        match_history = data[guild_id_str].get("match_history", [])
-        cutoff_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
-
-        matches = []
-        for match in match_history:
-            if match["date"] >= cutoff_date:
-                if player_filter is None or normalize_player_name(player_filter) in match["participants"]:
-                    matches.append(match)
-
-        # Sort by timestamp descending (most recent first)
-        matches.sort(key=lambda x: x["timestamp"], reverse=True)
-        return matches
 
 
 def fix_invalid_snapshots():

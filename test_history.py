@@ -130,56 +130,6 @@ async def test_trend_calculation():
         return False
 
 
-async def test_match_recording():
-    """Test recording and retrieving match history."""
-    print("[TEST] Match history recording")
-
-    guild_id = 123456789
-
-    match_data = {
-        "match_id": "test-match-123",
-        "date": (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d"),
-        "timestamp": (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT12:00:00Z"),
-        "map": "Erangel",
-        "game_mode": "squad-fpp",
-        "participants": ["testplayer1", "testplayer2"],
-        "outside_teammates": ["randomplayer"],
-        "is_win": True,
-        "placement": 1,
-        "total_kills": 15,
-        "total_damage": 2500,
-    }
-
-    try:
-        await history.record_match(
-            guild_id,
-            match_data["match_id"],
-            match_data["date"],
-            match_data["timestamp"],
-            match_data["map"],
-            match_data["game_mode"],
-            match_data["participants"],
-            match_data["outside_teammates"],
-            match_data["is_win"],
-            match_data["placement"],
-            match_data["total_kills"],
-            match_data["total_damage"],
-        )
-        print("  Match recorded successfully")
-
-        # Retrieve matches
-        matches = await history.get_guild_matches(guild_id, days=7)
-        if len(matches) == 1 and matches[0]["match_id"] == "test-match-123":
-            print(f"  Retrieved 1 match: {matches[0]['total_kills']} kills, {'WIN' if matches[0]['is_win'] else 'LOSS'}")
-            return True
-        else:
-            print(f"  FAIL: Expected 1 match, got {len(matches)}")
-            return False
-    except Exception as e:
-        print(f"  FAIL: Exception: {e}")
-        return False
-
-
 async def main():
     """Run all history tests."""
     print("Testing Historical Data Storage")
@@ -192,7 +142,6 @@ async def main():
     tests = [
         test_daily_snapshot,
         test_trend_calculation,
-        test_match_recording,
     ]
 
     results = await asyncio.gather(*(test() for test in tests))

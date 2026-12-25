@@ -927,35 +927,39 @@ async def lastactive(interaction: discord.Interaction):
 async def setactivitychannel(interaction: discord.Interaction):
     await setactivitychannel_impl(interaction)
 
-@bot.tree.command(description="[Admin] Set custom audit channel")
+@bot.tree.command(description="[Admin] Set the audit channel: this channel, or another server's (give both IDs)")
 @app_commands.guilds(ADMIN_SERVER_ID)
-async def setauditchannel(interaction: discord.Interaction):
+@app_commands.describe(server_id="Optional: ID of another server the bot is in",
+                       channel_id="Optional: ID of the channel in that server (required with server_id)")
+async def setauditchannel(interaction: discord.Interaction, server_id: str = None, channel_id: str = None):
     # Check whitelist only (synchronous, no async calls to prevent timeout)
     if interaction.user.id not in ADMIN_USER_IDS:
         await interaction.response.send_message("⛔ You are not authorized to use this command.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    await setauditchannel_impl(interaction, ADMIN_USER_IDS)
+    await setauditchannel_impl(interaction, ADMIN_USER_IDS, server_id, channel_id)
 
-@bot.tree.command(description="[Admin] Remove custom audit channel")
+@bot.tree.command(description="[Admin] Remove the audit channel for this server, or another server (server_id)")
 @app_commands.guilds(ADMIN_SERVER_ID)
-async def clearauditchannel(interaction: discord.Interaction):
+@app_commands.describe(server_id="Optional: ID of another server the bot is in")
+async def clearauditchannel(interaction: discord.Interaction, server_id: str = None):
     # Check whitelist only (synchronous, no async calls to prevent timeout)
     if interaction.user.id not in ADMIN_USER_IDS:
         await interaction.response.send_message("⛔ You are not authorized to use this command.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    await clearauditchannel_impl(interaction, ADMIN_USER_IDS)
+    await clearauditchannel_impl(interaction, ADMIN_USER_IDS, server_id)
 
-@bot.tree.command(description="[Admin] Show audit config")
+@bot.tree.command(description="[Admin] Show the audit config for this server, or another server (server_id)")
 @app_commands.guilds(ADMIN_SERVER_ID)
-async def showauditconfig(interaction: discord.Interaction):
+@app_commands.describe(server_id="Optional: ID of another server the bot is in")
+async def showauditconfig(interaction: discord.Interaction, server_id: str = None):
     # Check whitelist only (synchronous, no async calls to prevent timeout)
     if interaction.user.id not in ADMIN_USER_IDS:
         await interaction.response.send_message("⛔ You are not authorized to use this command.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    await showauditconfig_impl(interaction, ADMIN_USER_IDS)
+    await showauditconfig_impl(interaction, ADMIN_USER_IDS, server_id)
 
 RANKED_QUEUE_CHOICES = [app_commands.Choice(name=label, value=key) for key, label in RANKED_QUEUES.items()]
 

@@ -72,85 +72,6 @@ class TestHistoryConcurrency(unittest.TestCase):
 
         asyncio.run(run_test())
 
-    def test_concurrent_match_records(self):
-        """Test that concurrent match records don't corrupt the file."""
-        async def run_test():
-            guild_id = 123456789
-
-            # Simulate 10 concurrent match records
-            tasks = []
-            for i in range(10):
-                tasks.append(history.record_match(
-                    guild_id=guild_id,
-                    match_id=f"match_{i}",
-                    date="2026-10-05",
-                    timestamp="2026-10-05T12:00:00Z",
-                    map_name="Erangel",
-                    game_mode="squad-fpp",
-                    participants=[f"player{i}"],
-                    outside_teammates=[],
-                    is_win=i % 2 == 0,
-                    placement=i + 1,
-                    total_kills=i * 5,
-                    total_damage=i * 100.0,
-                ))
-
-            await asyncio.gather(*tasks)
-
-            # Verify the file is valid JSON
-            with open(history.HISTORY_PATH, "r") as f:
-                data = json.load(f)
-
-            # Verify we have all 10 matches
-            guild_data = data[str(guild_id)]
-            match_history = guild_data.get("match_history", [])
-            self.assertEqual(len(match_history), 10)
-
-            # Verify no duplicate match IDs
-            match_ids = [m["match_id"] for m in match_history]
-            self.assertEqual(len(match_ids), len(set(match_ids)))
-
-        asyncio.run(run_test())
-
-    def test_concurrent_participant_records(self):
-        """Test that concurrent participant records don't corrupt the file."""
-        async def run_test():
-            guild_id = 123456789
-
-            # Simulate 10 concurrent participant records
-            tasks = []
-            for i in range(10):
-                tasks.append(history.record_clan_participant(
-                    guild_id=guild_id,
-                    match_id=f"match_{i}",
-                    player_id=f"account_{i}",
-                    player_name=f"Player{i}",
-                    team_id=f"team_{i % 4}",  # 4 teams
-                    map_name="Erangel",
-                    placement=i + 1,
-                    kills=i * 2,
-                    damage=i * 50.0,
-                    created_at="2026-10-05T12:00:00Z",
-                    is_tracked=True,
-                ))
-
-            await asyncio.gather(*tasks)
-
-            # Verify the file is valid JSON
-            with open(history.HISTORY_PATH, "r") as f:
-                data = json.load(f)
-
-            # Verify we have all 10 participants
-            guild_data = data[str(guild_id)]
-            participants = guild_data.get("clan_participants", [])
-            self.assertEqual(len(participants), 10)
-
-            # Verify no duplicate (match_id, player_id) pairs
-            pairs = [(p["match_id"], p["player_id"]) for p in participants]
-            self.assertEqual(len(pairs), len(set(pairs)))
-
-        asyncio.run(run_test())
-
     def test_atomic_write_no_partial_json(self):
         """Test that atomic write pattern prevents partial JSON on crash."""
         async def run_test():
@@ -169,31 +90,21 @@ class TestHistoryConcurrency(unittest.TestCase):
 
             self.assertIn(str(guild_id), data)
 
-            # Write more data
-            await history.record_match(
-                guild_id=guild_id,
-                match_id="match_1",
-                date="2026-10-05",
-                timestamp="2026-10-05T12:00:00Z",
-                map_name="Erangel",
-                game_mode="squad-fpp",
-                participants=["player1"],
-                outside_teammates=[],
-                is_win=True,
-                placement=1,
-                total_kills=10,
-                total_damage=500.0,
+            # Write more data (a second day for the same player)
+            await history.record_daily_snapshot(
+                guild_id,
+                "2026-10-06",
+                {"player1": {"matches": 12, "wins": 3}}
             )
 
-            # Verify the file is still valid JSON after second write
+            # Verify the file is still valid JSON after the second write
             with open(history.HISTORY_PATH, "r") as f:
                 data = json.load(f)
 
-            # Verify both data structures exist
+            # Verify both days were kept
             guild_data = data[str(guild_id)]
             self.assertIn("daily_snapshots", guild_data)
-            self.assertIn("match_history", guild_data)
-            self.assertEqual(len(guild_data["match_history"]), 1)
+            self.assertEqual(sorted(guild_data["daily_snapshots"]), ["2026-10-05", "2026-10-06"])
 
         asyncio.run(run_test())
 
